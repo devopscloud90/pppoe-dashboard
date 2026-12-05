@@ -4,7 +4,7 @@ const duration = s => { s=Number(s||0); const d=Math.floor(s/86400); s%=86400; c
 const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){
  try{
-  const r=await fetch('/api/dashboard',{cache:'no-store'}); if(!r.ok) throw new Error(await r.text()); const d=await r.json();
+  const r=await fetch('/api/dashboard',{cache:'no-store'}); if(r.status===401){location.href='/login';return;} if(!r.ok) throw new Error(await r.text()); const d=await r.json();
   $('status').textContent='Online'; $('status').className='pill ok'; $('online').textContent=d.summary.online||0;
   $('todayUp').textContent=bytes(d.today.upload_bytes); $('todayDown').textContent=bytes(d.today.download_bytes); $('allTotal').textContent=bytes(d.summary.total_bytes);
   $('updated').textContent=`Updated ${new Date(d.generated_at).toLocaleTimeString()}`;

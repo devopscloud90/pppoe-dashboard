@@ -186,18 +186,40 @@ def auth_context():
             'auth_user_id': session.get('user_id')}
 
 
+def _client_ip():
+    # Behind the Nginx proxy every request appears to come from 127.0.0.1, so the
+    # per-IP part of the throttle only works if we honour X-Real-IP, which the
+    # proxy sets (deploy/nginx.conf). The app itself binds to 127.0.0.1 only.
+    return request.headers.get('X-Real-IP') or request.remote_addr
+
+
 def _throttle_key(username):
-    return f"{request.remote_addr}|{username.lower()}"
+    return f"{_client_ip()}|{username.lower()}"
+
+
+def _prune_failed_logins(now):
+    """Drop expired entries so the dict cannot grow without bound."""
+    for key in list(_failed_logins):
+        attempts = [t for t in _failed_logins[key] if now - t < LOGIN_WINDOW]
+        if attempts:
+            _failed_logins[key] = attempts
+        else:
+            _failed_logins.pop(key, None)
 
 
 def _is_throttled(key):
     now = time.time()
-    attempts = [t for t in _failed_logins[key] if now - t < LOGIN_WINDOW]
+    attempts = [t for t in _failed_logins.get(key, []) if now - t < LOGIN_WINDOW]
     if attempts:
         _failed_logins[key] = attempts
     else:
         _failed_logins.pop(key, None)
     return len(attempts) >= LOGIN_MAX_ATTEMPTS
+
+
+# Compared when the username does not exist so that unknown and wrong-password
+# attempts take the same time (prevents username enumeration via timing).
+_DUMMY_HASH = generate_password_hash(secrets.token_hex(32))
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -206,17 +228,23 @@ def login():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         key = _throttle_key(username)
+        _prune_failed_logins(time.time())
         if _is_throttled(key):
             flash('Too many failed attempts. Try again later.', 'error')
             return render_template('login.html'), 429
         user = row('SELECT id, username, password_hash, role, enabled FROM dashboard_users WHERE username=%s', (username,))
-        if user and user['enabled'] and check_password_hash(user['password_hash'], password):
+        if user and user['enabled']:
+            ok = check_password_hash(user['password_hash'], password)
+        else:
+            ok = False
+            check_password_hash(_DUMMY_HASH, password)
+        if ok:
             _failed_logins.pop(key, None)
             session.clear()
             session.update(user_id=user['id'], username=user['username'], role=user['role'])
             csrf_token()
             execute('UPDATE dashboard_users SET last_login=NOW() WHERE id=%s', (user['id'],))
-            return redirect(safe_next(request.args.get('next')) or url_for('index'))
+            return redirect(safe_next(request.args.get('next')) or url_for('dashboard_page'))
         _failed_logins[key].append(time.time())
         flash('Invalid username or password.', 'error')
     return render_template('login.html')
@@ -228,10 +256,16 @@ def logout():
     return redirect(url_for('login'))
 
 
-# --------------------------------------------------------------------------- dashboard
+# --------------------------------------------------------------------------- home page
 @app.get('/')
+def home():
+    return render_template('home.html', logged_in=bool(session.get('user_id')))
+
+
+# --------------------------------------------------------------------------- dashboard
+@app.get('/dashboard')
 @login_required
-def index():
+def dashboard_page():
     refresh = parse_int(os.getenv('REFRESH_SECONDS', '5'), 2, 3600) or 5
     return render_template('index.html', refresh_seconds=refresh)
 
@@ -361,6 +395,10 @@ def toggle_user(user_id):
 
 
 # --------------------------------------------------------------------------- subscriber policies
+def subscriber_exists(username):
+    return bool(row('SELECT 1 FROM radcheck WHERE username=%s LIMIT 1', (username,)))
+
+
 # Calendar-month usage per user. '%%' is required because these queries are executed with params.
 MONTH_USAGE_SQL = ("SELECT username, SUM(COALESCE(acctinputoctets,0)+COALESCE(acctoutputoctets,0)) used "
                    "FROM radacct WHERE acctstarttime >= DATE_FORMAT(CURRENT_DATE(),'%%Y-%%m-01') "
@@ -422,11 +460,14 @@ def update_subscriber_policy(username):
     quota_bytes = None
     if quota_gb:
         value = parse_nonneg_float(quota_gb)
-        if value is None or value > 1_000_000:
-            flash('Quota must be a number between 0 and 1,000,000 GiB.', 'error')
+        if value is None or value <= 0 or value > 1_000_000:
+            flash('Quota must be a positive number up to 1,000,000 GiB (leave empty for unlimited).', 'error')
             return redirect(url_for('subscribers'))
-        quota_bytes = int(value * GIB)
+        quota_bytes = int(round(value * GIB))
     quota_enabled = 1 if request.form.get('quota_enabled') else 0
+    if not subscriber_exists(username):
+        flash('Unknown subscriber.', 'error')
+        return redirect(url_for('subscribers'))
 
     def work():
         execute('INSERT INTO subscriber_policies(username,profile_id,monthly_quota_bytes,quota_enabled) '
@@ -443,6 +484,10 @@ def update_subscriber_policy(username):
 @app.post('/subscribers/<path:username>/suspend')
 @role_required('operator')
 def suspend_subscriber(username):
+    if not subscriber_exists(username):
+        flash('Unknown subscriber.', 'error')
+        return redirect(url_for('subscribers'))
+
     def work():
         execute('INSERT INTO subscriber_policies(username,suspended) VALUES(%s,1) '
                 'ON DUPLICATE KEY UPDATE suspended=NOT suspended', (username,), commit=False)

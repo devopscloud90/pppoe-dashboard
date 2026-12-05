@@ -97,7 +97,7 @@ def test_usage_accepts_valid_days(client, users, login):
     assert resp.get_json()['username'] == 'alice'
 
 
-@pytest.mark.parametrize('quota', ['inf', 'nan', '-1', 'abc', '2000000'])
+@pytest.mark.parametrize('quota', ['inf', 'nan', '-1', '0', 'abc', '2000000'])
 def test_policy_rejects_bad_quota(client, users, login, flashes, quota):
     login(OPERATOR)
     resp = client.post('/subscribers/alice/policy', data={'csrf_token': CSRF, 'quota_gb': quota})
@@ -139,18 +139,20 @@ def real_admin(db):
     return db
 
 
-def _post_login(client, password, next_url=None):
+def _post_login(client, password, next_url=None, real_ip=None):
     client.get('/login')
     token = csrf_from_session(client)
     url = '/login' + (f'?next={next_url}' if next_url else '')
-    return client.post(url, data={'csrf_token': token, 'username': 'admin', 'password': password})
+    headers = {'X-Real-IP': real_ip} if real_ip else {}
+    return client.post(url, data={'csrf_token': token, 'username': 'admin', 'password': password},
+                       headers=headers)
 
 
 @pytest.mark.parametrize('target', ['https://evil.example/', '//evil.example/', '/\\evil.example', 'javascript:alert(1)'])
 def test_login_ignores_external_next(client, real_admin, target):
     resp = _post_login(client, 'correct-horse-battery', target)
     assert resp.status_code == 302
-    assert resp.headers['Location'] == '/'
+    assert resp.headers['Location'] == '/dashboard'
 
 
 def test_login_follows_local_next(client, real_admin):
@@ -171,7 +173,7 @@ def test_login_form_has_csrf_field(client, db):
 
 def test_dashboard_forms_have_csrf_field(client, users, login):
     login(ADMIN)
-    assert b'name="csrf_token"' in client.get('/').data
+    assert b'name="csrf_token"' in client.get('/dashboard').data
     assert b'name="csrf_token"' in client.get('/admin/users').data
 
 
@@ -199,7 +201,7 @@ def test_post_with_csrf_is_accepted(client, users, login):
 def test_disabled_user_is_logged_out(client, users, login):
     login(VIEWER)
     users.users[VIEWER]['enabled'] = 0
-    resp = client.get('/')
+    resp = client.get('/dashboard')
     assert resp.status_code == 302
     assert resp.headers['Location'].startswith('/login')
     assert client.get('/api/dashboard').status_code == 401
@@ -322,6 +324,7 @@ def test_successful_login_clears_failures(client, real_admin):
 
 # --------------------------------------------------------------------------- data integrity
 def test_policy_update_writes_filter_id(client, users, login):
+    users.add_radcheck('alice')
     users.add_profile(1, 'Starter-10M', 10240, 5120)
     login(OPERATOR)
     client.post('/subscribers/alice/policy', data={'csrf_token': CSRF, 'profile_id': '1',
@@ -334,6 +337,7 @@ def test_policy_update_writes_filter_id(client, users, login):
 
 
 def test_policy_update_is_atomic(client, users, login):
+    users.add_radcheck('erin')
     users.add_profile(1, 'Starter-10M', 10240, 5120)
     users.policy('erin')
     users.radreply.append({'id': 1, 'username': 'erin', 'attribute': 'Filter-Id', 'op': ':=', 'value': '1/1'})
@@ -400,3 +404,110 @@ def test_special_character_usernames_round_trip(client, users, login):
 
     client.post('/subscribers/a/b%23c/policy', data={'csrf_token': CSRF})
     assert 'a/b#c' in users.policies
+
+
+# --------------------------------------------------------------------------- unknown subscribers
+def test_policy_for_unknown_subscriber_is_rejected(client, users, login, flashes):
+    users.add_profile(1, 'Starter-10M', 10240, 5120)
+    login(OPERATOR)
+    resp = client.post('/subscribers/ghost/policy', data={'csrf_token': CSRF, 'profile_id': '1',
+                                                          'quota_gb': '5', 'quota_enabled': 'on'})
+    assert resp.status_code == 302
+    assert 'ghost' not in users.policies
+    assert any('Unknown subscriber' in m for m in flashes())
+
+
+def test_suspend_for_unknown_subscriber_is_rejected(client, users, login, flashes):
+    login(OPERATOR)
+    resp = client.post('/subscribers/ghost/suspend', data={'csrf_token': CSRF})
+    assert resp.status_code == 302
+    assert 'ghost' not in users.policies
+    assert not users.rejects('ghost')
+    assert any('Unknown subscriber' in m for m in flashes())
+
+
+# --------------------------------------------------------------------------- login throttle fixes
+def test_throttle_separates_clients_behind_proxy(client, real_admin):
+    """Two clients behind the Nginx proxy are throttled independently via X-Real-IP."""
+    for _ in range(app_module.LOGIN_MAX_ATTEMPTS):
+        resp = _post_login(client, 'wrong-password')
+        assert resp.status_code == 200
+    # Same worker, different client IP: must not inherit the other client's failures.
+    resp = _post_login(client, 'correct-horse-battery', real_ip='192.168.99.50')
+    assert resp.status_code == 302
+    # And the blocked IP is still throttled.
+    assert _post_login(client, 'correct-horse-battery').status_code == 429
+
+
+def test_failed_login_entries_expire(client, real_admin, monkeypatch):
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(app_module.time, 'time', lambda: clock['now'])
+    app_module._failed_logins.clear()
+    for _ in range(app_module.LOGIN_MAX_ATTEMPTS):
+        assert _post_login(client, 'wrong-password').status_code == 200
+    assert _post_login(client, 'correct-horse-battery').status_code == 429
+    clock['now'] += app_module.LOGIN_WINDOW + 1
+    app_module._prune_failed_logins(clock['now'])
+    assert app_module._failed_logins == {}
+    assert _post_login(client, 'correct-horse-battery').status_code == 302
+
+
+def test_unknown_user_login_verifies_dummy_hash(client, real_admin, monkeypatch):
+    """Unknown usernames run the same expensive hash check (no timing enumeration)."""
+    calls = []
+
+    def spy(hash_value, password):
+        calls.append(hash_value)
+        return False
+
+    monkeypatch.setattr(app_module, 'check_password_hash', spy)
+    client.get('/login')
+    resp = client.post('/login', data={'csrf_token': csrf_from_session(client),
+                                       'username': 'no-such-user', 'password': 'whatever-password'})
+    assert resp.status_code == 200
+    assert b'Invalid username or password' in resp.data
+    assert calls == [app_module._DUMMY_HASH]
+
+
+# --------------------------------------------------------------------------- quota of zero
+def test_zero_quota_with_enforce_is_rejected(client, users, login, flashes):
+    users.add_radcheck('alice')
+    login(OPERATOR)
+    client.post('/subscribers/alice/policy', data={'csrf_token': CSRF, 'quota_gb': '0',
+                                                   'quota_enabled': 'on'})
+    assert 'alice' not in users.policies
+    assert any('positive number' in m for m in flashes())
+
+
+# --------------------------------------------------------------------------- public homepage
+def test_homepage_is_public(client, db):
+    resp = client.get('/')
+    assert resp.status_code == 200
+    assert b'AZ Network Services' in resp.data
+    assert b'/login' in resp.data
+
+
+def test_homepage_offers_dashboard_link_when_logged_in(client, users, login):
+    login(OPERATOR)
+    body = client.get('/').get_data(as_text=True)
+    assert '/dashboard' in body
+    assert 'Open dashboard' in body
+
+
+def test_homepage_shows_sign_in_when_anonymous(client, db):
+    body = client.get('/').get_data(as_text=True)
+    assert 'Sign in' in body
+    assert '/dashboard' not in body
+
+
+def test_dashboard_requires_login(client, db):
+    resp = client.get('/dashboard')
+    assert resp.status_code == 302
+    assert resp.headers['Location'].startswith('/login')
+
+
+def test_dashboard_renders_for_users(client, users, login):
+    login(VIEWER)
+    resp = client.get('/dashboard')
+    assert resp.status_code == 200
+    assert b'PPPoE Subscriber Dashboard' in resp.data

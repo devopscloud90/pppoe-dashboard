@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="AZ Network Services">
+  <defs>
+    <linearGradient id="azg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#48a9ff"/>
+      <stop offset="1" stop-color="#2bd4a4"/>
+    </linearGradient>
+  </defs>
+  <!-- hexagon base -->
+  <path d="M48 5 84 25v46L48 91 12 71V25z" fill="none" stroke="url(#azg)" stroke-width="5" stroke-linejoin="round"/>
+  <!-- network nodes -->
+  <g stroke="#48a9ff" stroke-width="2" opacity=".8">
+    <path d="M30 62h36M48 34v28"/>
+  </g>
+  <g fill="#eaf2ff">
+    <circle cx="30" cy="62" r="3.5"/>
+    <circle cx="48" cy="34" r="3.5"/>
+    <circle cx="66" cy="62" r="3.5"/>
+    <circle cx="48" cy="62" r="4.5"/>
+  </g>
+  <!-- AZ monogram -->
+  <text x="48" y="79" text-anchor="middle" font-family="system-ui,Segoe UI,sans-serif"
+        font-size="30" font-weight="800" fill="url(#azg)">AZ</text>
+</svg>

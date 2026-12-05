@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AZ Network Services · PPPoE Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <nav class="home-nav">
+    <a class="brand" href="{{ url_for('home') }}">
+      <img src="/static/logo.svg" alt="" class="brand-logo">
+      <span class="brand-name">AZ <b>Network Services</b></span>
+    </a>
+    {% if logged_in %}
+      <a class="button-link" href="{{ url_for('dashboard_page') }}">Open dashboard</a>
+    {% else %}
+      <a class="button-link" href="{{ url_for('login') }}">Sign in</a>
+    {% endif %}
+  </nav>
+
+  <main class="home-hero">
+    <img src="/static/logo.svg" alt="AZ Network Services" class="hero-logo">
+    <h1>AZ Network Services</h1>
+    <p class="tagline">PPPoE subscriber monitoring, bandwidth profiles and quota management —
+      powered by FreeRADIUS + MySQL.</p>
+    {% if logged_in %}
+      <a class="cta" href="{{ url_for('dashboard_page') }}">Go to dashboard →</a>
+    {% else %}
+      <a class="cta" href="{{ url_for('login') }}">Sign in to the dashboard →</a>
+    {% endif %}
+  </main>
+
+  <section class="home-features wrap">
+    <article class="panel feature">
+      <h2>Live session monitoring</h2>
+      <p>Active PPPoE sessions, traffic counters and accounting age, refreshed automatically from RADIUS accounting data.</p>
+    </article>
+    <article class="panel feature">
+      <h2>Bandwidth profiles</h2>
+      <p>Shaping profiles pushed to VyOS via RADIUS <code>Filter-Id</code> — Starter, Standard and Premium tiers out of the box.</p>
+    </article>
+    <article class="panel feature">
+      <h2>Quotas &amp; suspension</h2>
+      <p>Calendar-month usage quotas with one-click suspend/unsuspend. Manual RADIUS rules are always preserved.</p>
+    </article>
+  </section>
+
+  <footer class="home-footer">
+    <span>© 2026 AZ Network Services</span>
+    <span class="dot">·</span>
+    <a href="/healthz">Service status</a>
+  </footer>
+</body>
+</html>

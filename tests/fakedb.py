@@ -200,6 +200,8 @@ class FakeDB:
                     and self.usage.get(n, 0) >= sp['monthly_quota_bytes']]
 
         # --- RADIUS tables
+        if s.startswith('SELECT 1 FROM radcheck WHERE username=%s'):
+            return [{'1': 1}] if any(r['username'] == p[0] for r in self.radcheck) else []
         if s.startswith("DELETE FROM radreply WHERE username=%s AND attribute='Filter-Id'"):
             self._begin()
             self.radreply = [r for r in self.radreply

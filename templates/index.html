@@ -7,7 +7,7 @@
 </head>
 <body>
   <main class="wrap">
-    <header><div><h1>PPPoE Subscriber Dashboard</h1><p>FreeRADIUS + MySQL accounting</p></div><div class="top-actions"><span class="user-chip">{{ auth_user }} · {{ auth_role }}</span>{% if auth_role in ["operator","admin"] %}<a class="button-link" href="/subscribers">Subscribers</a>{% endif %}{% if auth_role == "admin" %}<a class="button-link" href="/admin/users">Users</a>{% endif %}<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="button-link" type="submit">Sign out</button></form><div id="status" class="pill">Loading</div></div></header>
+    <header><div class="brand-row"><a class="brand" href="/"><img src="/static/logo.svg" alt="" class="brand-logo"><span class="brand-name">AZ <b>Network Services</b></span></a><h1>PPPoE Subscriber Dashboard</h1><p>FreeRADIUS + MySQL accounting</p></div><div class="top-actions"><a class="button-link" href="/">Home</a><span class="user-chip">{{ auth_user }} · {{ auth_role }}</span>{% if auth_role in ["operator","admin"] %}<a class="button-link" href="/subscribers">Subscribers</a>{% endif %}{% if auth_role == "admin" %}<a class="button-link" href="/admin/users">Users</a>{% endif %}<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="button-link" type="submit">Sign out</button></form><div id="status" class="pill">Loading</div></div></header>
     <section class="cards">
       <article><span>Online</span><strong id="online">-</strong></article>
       <article><span>Today's upload</span><strong id="todayUp">-</strong></article>

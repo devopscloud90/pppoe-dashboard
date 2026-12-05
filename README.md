@@ -49,6 +49,8 @@ Open `http://192.168.99.20/` from the management network.
 
 ## API
 
+- `GET /` — public company homepage (AZ Network Services branding, no login required)
+- `GET /dashboard` — the dashboard (login required; `/` used to be the dashboard)
 - `GET /healthz`
 - `GET /api/dashboard`
 - `GET /api/users/sqltest/usage?days=30`
@@ -177,3 +179,29 @@ pytest -q
 ```
 
 The same tests run automatically on GitHub Actions (`.github/workflows/tests.yml`) for every push to `main`/`master` and every pull request, on Python 3.11 and 3.12. A JUnit report is attached to each run as an artifact.
+
+# Running the dashboard from a workstation (remote database)
+
+The database runs on `192.168.99.20` (radius01). To run the dashboard from another
+machine on the management network (e.g. `192.168.99.1`), create a grant for that
+client and copy `.env` with `DB_HOST=192.168.99.20`:
+
+```sql
+-- On radius01, as MySQL root. Grant the same rights as the 127.0.0.1 user,
+-- but for the workstation's address (or the whole subnet with '192.168.99.%').
+CREATE USER 'radius_dashboard'@'192.168.99.1' IDENTIFIED BY 'USE-A-NEW-STRONG-PASSWORD';
+GRANT SELECT ON radius.radacct TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT ON radius.radpostauth TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT, INSERT, UPDATE ON radius.dashboard_users TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.bandwidth_profiles TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.subscriber_policies TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.radreply TO 'radius_dashboard'@'192.168.99.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.radcheck TO 'radius_dashboard'@'192.168.99.1';
+FLUSH PRIVILEGES;
+```
+
+MySQL must also be listening on the management interface (`bind-address` in
+`/etc/mysql/…/mysqld.cnf` must not be `127.0.0.1` only; port 3306 must be allowed
+by any host firewall on radius01). Set `DB_HOST=192.168.99.20` and the matching
+`DB_PASSWORD` in the workstation's `.env`, then start the app with
+`python app.py` (it binds to `127.0.0.1:8080`).
