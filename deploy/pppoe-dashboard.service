@@ -1,0 +1,22 @@
+[Unit]
+Description=PPPoE FreeRADIUS Dashboard
+After=network-online.target mysql.service mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pppoedash
+Group=pppoedash
+WorkingDirectory=/opt/pppoe-dashboard
+EnvironmentFile=/opt/pppoe-dashboard/.env
+ExecStart=/opt/pppoe-dashboard/venv/bin/gunicorn --workers 2 --bind 127.0.0.1:8080 --access-logfile - --error-logfile - app:app
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/pppoe-dashboard
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+# Test-only dependencies. The tests stub flask_mysqldb, so mysqlclient is not needed.
+Flask==3.1.0
+python-dotenv==1.0.1
+pytest>=8.0
