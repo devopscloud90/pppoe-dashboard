@@ -135,12 +135,15 @@ sudo cp /opt/pppoe-dashboard/deploy/pppoe-dashboard.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-Create a certificate (self-signed is fine for the lab):
+Create a certificate (self-signed is fine for the lab). The subjectAltName entry lets browsers match it whether you open the dashboard by IP or by hostname:
 
 ```bash
 sudo openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
-  -keyout /etc/ssl/private/pppoe-dashboard.key -out /etc/ssl/certs/pppoe-dashboard.crt \
-  -subj "/CN=radius01"
+  -keyout /etc/ssl/private/pppoe-dashboard.key \
+  -out /etc/ssl/certs/pppoe-dashboard.crt \
+  -subj "/CN=radius01" \
+  -addext "subjectAltName=IP:192.168.99.20,DNS:radius01"
+sudo chmod 600 /etc/ssl/private/pppoe-dashboard.key
 sudo cp /opt/pppoe-dashboard/deploy/nginx.conf /etc/nginx/sites-available/pppoe-dashboard
 sudo nginx -t && sudo systemctl reload nginx
 ```
