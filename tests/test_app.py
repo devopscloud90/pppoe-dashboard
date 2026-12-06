@@ -622,8 +622,8 @@ def test_suspend_form_sends_desired_state(client, users, login):
 def test_dashboard_button_points_to_dashboard(client, users, login, path, role):
     login(role)
     page = client.get(path).get_data(as_text=True)
-    assert '<a class="button-link" href="/dashboard">Dashboard</a>' in page
-    assert '<a class="button-link" href="/">Dashboard</a>' not in page
+    assert 'href="/dashboard"' in page
+    assert 'href="/">Dashboard' not in page
 
 
 def test_quota_input_has_single_min(client, users, login):

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}AZ Network Services{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <nav class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <img src="/static/logo.svg" alt="" class="brand-logo">
+        <span class="brand-name">AZ <b>Network Services</b></span>
+      </a>
+      <div class="nav-links">
+        {% if auth_user %}
+          <a href="/dashboard" class="nav-link{% if request.path == '/dashboard' %} active{% endif %}">Dashboard</a>
+          {% if auth_role in ['operator', 'admin'] %}
+            <a href="/subscribers" class="nav-link{% if request.path == '/subscribers' %} active{% endif %}">Subscribers</a>
+          {% endif %}
+          {% if auth_role == 'admin' %}
+            <a href="/admin/users" class="nav-link{% if request.path == '/admin/users' %} active{% endif %}">Users</a>
+          {% endif %}
+        {% endif %}
+      </div>
+      <div class="nav-right">
+        {% if auth_user %}
+          <span class="user-chip"><span class="dot ok"></span>{{ auth_user }} · {{ auth_role }}</span>
+          <form method="post" action="/logout" class="inline-form-btn">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="btn ghost">Sign out</button>
+          </form>
+        {% else %}
+          <a class="btn primary" href="/login">Sign in</a>
+        {% endif %}
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <div class="flashes">
+          {% for category, message in messages %}
+            <div class="flash {{ category }}">{{ message }}</div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <span>© 2026 AZ Network Services</span>
+    <span class="sep">·</span>
+    <a href="/healthz">Service status</a>
+  </footer>
+</body>
+</html>

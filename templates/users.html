@@ -1,1 +1,60 @@
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dashboard users</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="wrap"><header><div><h1>Dashboard users</h1><p>Role-based access control</p></div><a class="button-link" href="{{ url_for('dashboard_page') }}">Dashboard</a></header>{% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}<section class="panel"><h2>Create user</h2><form class="inline-form" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input name="username" placeholder="Username" required><input type="password" name="password" placeholder="Password (12+ chars)" required minlength="12"><select name="role">{% for role in roles %}<option>{{ role }}</option>{% endfor %}</select><button>Create</button></form></section><section class="panel"><h2>Accounts</h2><div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Enabled</th><th>Last login</th><th>Actions</th></tr></thead><tbody>{% for u in users %}<tr><td>{{ u.username }}</td><td><form method="post" action="/admin/users/{{u.id}}/role"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><select name="role" onchange="this.form.submit()">{% for role in roles %}<option {% if role==u.role %}selected{% endif %}>{{role}}</option>{% endfor %}</select></form></td><td>{{ 'Yes' if u.enabled else 'No' }}</td><td>{{ u.last_login or '-' }}</td><td><form method="post" action="/admin/users/{{u.id}}/toggle"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button {% if u.id==session.user_id %}disabled{% endif %}>{{ 'Disable' if u.enabled else 'Enable' }}</button></form></td></tr>{% endfor %}</tbody></table></div></section></main></body></html>
+{% extends "base.html" %}
+{% block title %}Users · AZ Network Services{% endblock %}
+{% block content %}
+
+<div class="page-head">
+  <div>
+    <h1>Dashboard users</h1>
+    <p class="sub">Role-based access control</p>
+  </div>
+</div>
+
+<section class="panel">
+  <h2>Create user</h2>
+  <form class="inline-form" method="post" style="margin-top:12px">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>Username<input name="username" placeholder="Username" required></label>
+    <label>Password<input type="password" name="password" placeholder="12+ characters" required minlength="12"></label>
+    <label>Role<select name="role">{% for role in roles %}<option>{{ role }}</option>{% endfor %}</select></label>
+    <span></span>
+    <button class="btn primary">Create user</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>Accounts</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>Role</th><th>Enabled</th><th>Last login</th><th>Actions</th></tr></thead>
+      <tbody>
+      {% for u in users %}
+        <tr>
+          <td><b>{{ u.username }}</b></td>
+          <td>
+            <form method="post" action="/admin/users/{{ u.id }}/role">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <select name="role" onchange="this.form.submit()">
+                {% for role in roles %}<option {% if role == u.role %}selected{% endif %}>{{ role }}</option>{% endfor %}
+              </select>
+            </form>
+          </td>
+          <td><span class="result {{ 'accept' if u.enabled else 'reject' }}">{{ 'Yes' if u.enabled else 'No' }}</span></td>
+          <td class="mono">{{ u.last_login or '–' }}</td>
+          <td>
+            <form method="post" action="/admin/users/{{ u.id }}/toggle">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button {% if u.id == session.user_id %}disabled title="You cannot disable your own account"{% endif %}
+                      class="{{ '' if u.enabled else 'btn' }}">{{ 'Disable' if u.enabled else 'Enable' }}</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="note" style="margin-top:14px">Roles: <b>viewer</b> can view the dashboard, <b>operator</b> manages subscriber
+    policies, <b>admin</b> additionally manages profiles, quota enforcement and these accounts. The last enabled admin
+    cannot be demoted or disabled.</p>
+</section>
+
+{% endblock %}

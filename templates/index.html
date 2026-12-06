@@ -1,25 +1,42 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PPPoE Subscriber Dashboard</title>
-  <link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-  <main class="wrap">
-    <header><div class="brand-row"><a class="brand" href="/"><img src="/static/logo.svg" alt="" class="brand-logo"><span class="brand-name">AZ <b>Network Services</b></span></a><h1>PPPoE Subscriber Dashboard</h1><p>FreeRADIUS + MySQL accounting</p></div><div class="top-actions"><a class="button-link" href="/">Home</a><span class="user-chip">{{ auth_user }} · {{ auth_role }}</span>{% if auth_role in ["operator","admin"] %}<a class="button-link" href="/subscribers">Subscribers</a>{% endif %}{% if auth_role == "admin" %}<a class="button-link" href="/admin/users">Users</a>{% endif %}<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="button-link" type="submit">Sign out</button></form><div id="status" class="pill">Loading</div></div></header>
-    <section class="cards">
-      <article><span>Online</span><strong id="online">-</strong></article>
-      <article><span>Today's upload</span><strong id="todayUp">-</strong></article>
-      <article><span>Today's download</span><strong id="todayDown">-</strong></article>
-      <article><span>All-time traffic</span><strong id="allTotal">-</strong></article>
-    </section>
-    <section class="panel"><div class="panel-head"><h2>Active sessions</h2><span id="updated"></span></div>
-      <div class="table-wrap"><table><thead><tr><th>User</th><th>IPv4</th><th>Online</th><th>Upload</th><th>Download</th><th>Total</th><th>Accounting age</th></tr></thead><tbody id="sessions"></tbody></table></div>
-    </section>
-    <section class="panel"><h2>Recent authentication</h2>
-      <div class="table-wrap"><table><thead><tr><th>User</th><th>Result</th><th>Time</th></tr></thead><tbody id="auth"></tbody></table></div>
-    </section>
-  </main>
-<script>window.REFRESH_SECONDS={{ refresh_seconds }};</script><script src="/static/app.js"></script>
-</body></html>
+{% extends "base.html" %}
+{% block title %}Dashboard · AZ Network Services{% endblock %}
+{% block content %}
+
+<div class="page-head">
+  <div>
+    <h1>PPPoE Subscriber Dashboard</h1>
+    <p class="sub">FreeRADIUS + MySQL accounting · auto-refresh every {{ refresh_seconds }}s</p>
+  </div>
+  <div id="status" class="pill">Loading…</div>
+</div>
+
+<section class="cards">
+  <article><span>Online now</span><strong id="online">–</strong></article>
+  <article><span>Today's upload</span><strong id="todayUp">–</strong></article>
+  <article><span>Today's download</span><strong id="todayDown">–</strong></article>
+  <article><span>All-time traffic</span><strong id="allTotal">–</strong></article>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Active sessions</h2><span id="updated"></span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>IPv4</th><th>Online</th><th>Upload</th><th>Download</th><th>Total</th><th>Accounting age</th></tr></thead>
+      <tbody id="sessions"></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Recent authentication</h2><span>last 10 attempts</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>Result</th><th>Time</th></tr></thead>
+      <tbody id="auth"></tbody>
+    </table>
+  </div>
+</section>
+
+<script>window.REFRESH_SECONDS={{ refresh_seconds }};</script>
+<script src="/static/app.js"></script>
+{% endblock %}
