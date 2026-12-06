@@ -5,3 +5,6 @@ venv/
 .venv/
 .pytest_cache/
 pytest-report.xml
+
+fix-db*.sh
+harden2-final*
