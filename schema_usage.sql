@@ -5,14 +5,14 @@
 --                  only the growth since the previous run.
 
 CREATE TABLE IF NOT EXISTS usage_daily (
-  username VARCHAR(64) NOT NULL,
+  username VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
   usage_date DATE NOT NULL,
   upload_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
   download_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (username, usage_date),
   KEY idx_usage_daily_date (usage_date)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS usage_progress (
   radacctid BIGINT NOT NULL,
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS usage_progress (
   output_octets BIGINT UNSIGNED NOT NULL,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (radacctid)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- One-time seed, only when the rollup has never run (usage_progress is empty):
 --  1. record every existing session's current counters as the baseline, then

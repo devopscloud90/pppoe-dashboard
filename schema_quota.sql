@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS bandwidth_profiles (
  upload_kbps INT UNSIGNED NOT NULL,
  description VARCHAR(255) NULL,
  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS subscriber_policies (
  username VARCHAR(64) PRIMARY KEY,
  profile_id INT UNSIGNED NULL,
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS subscriber_policies (
  filter_radreply_id INT UNSIGNED NULL,
  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
  CONSTRAINT fk_policy_profile FOREIGN KEY(profile_id) REFERENCES bandwidth_profiles(id) ON DELETE SET NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 INSERT IGNORE INTO bandwidth_profiles(name,download_kbps,upload_kbps,description) VALUES
  ('Starter-10M',10240,5120,'10 Mbps download / 5 Mbps upload'),
  ('Standard-50M',51200,10240,'50 Mbps download / 10 Mbps upload'),

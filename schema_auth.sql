@@ -8,4 +8,4 @@ CREATE TABLE IF NOT EXISTS dashboard_users (
   last_login DATETIME NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uq_dashboard_users_username (username)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
