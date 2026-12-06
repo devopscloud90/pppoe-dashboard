@@ -15,7 +15,7 @@
         <span class="brand-name" style="font-size:16px">AZ <b>Network Services</b></span>
       </div>
       <h1 style="font-size:22px;margin-top:14px">PPPoE Dashboard</h1>
-      <p>Sign in to subscriber monitoring</p>
+      <p>Sign in to subscriber monitoring{% if auth_ad %} — local account or <b>aznetlab.com</b> domain user{% endif %}</p>
 
       {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}

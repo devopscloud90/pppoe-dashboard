@@ -29,7 +29,7 @@
       <tbody>
       {% for u in users %}
         <tr>
-          <td><b>{{ u.username }}</b></td>
+          <td><b>{{ u.username }}</b>{% if u.auth_source == 'ad' %}<small>aznetlab.com</small>{% endif %}</td>
           <td>
             <form method="post" action="/admin/users/{{ u.id }}/role">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

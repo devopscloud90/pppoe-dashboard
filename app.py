@@ -1,6 +1,7 @@
 import ipaddress
 import math
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -46,6 +47,77 @@ GIB = 1024 ** 3
 LOGIN_MAX_ATTEMPTS = int(os.getenv('LOGIN_MAX_ATTEMPTS', '5'))
 LOGIN_WINDOW = int(os.getenv('LOGIN_WINDOW_SECONDS', '300'))
 _failed_logins = defaultdict(list)
+
+# --------------------------------------------------------------------------- Active Directory
+# Domain accounts authenticate against aznetlab.com (radius01 is joined via SSSD);
+# local accounts always authenticate first, so a domain outage cannot lock out
+# the emergency administrator.
+AD_ENABLED = os.getenv('AD_ENABLED', 'false').lower() == 'true'
+AD_SERVER = os.getenv('AD_SERVER', '172.16.10.1')
+AD_DOMAIN = os.getenv('AD_DOMAIN', 'aznetlab.com')
+AD_BASE_DN = os.getenv('AD_BASE_DN', 'DC=aznetlab,DC=com')
+AD_BIND_DN = os.getenv('AD_BIND_DN', '')            # service account, e.g. svc-pppoedash@aznetlab.com
+AD_BIND_PASSWORD = os.getenv('AD_BIND_PASSWORD', '')
+AD_ADMIN_GROUP = os.getenv('AD_ADMIN_GROUP', 'PPPoE-Dashboard-Admins')
+AD_OPERATOR_GROUP = os.getenv('AD_OPERATOR_GROUP', 'PPPoE-Dashboard-Operators')
+AD_STARTTLS = os.getenv('AD_STARTTLS', 'true').lower() == 'true'
+# Set AD_TLS_VALIDATE=true once the lab has a trusted CA (e.g. AD CS deployed);
+# the lab DC currently uses a self-signed certificate.
+AD_TLS_VALIDATE = os.getenv('AD_TLS_VALIDATE', 'false').lower() == 'true'
+
+_AD_USERNAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+def role_from_groups(groups):
+    """Map AD group memberships (DNs or plain names) to a dashboard role."""
+    names = set()
+    for g in groups or []:
+        name = g.split(',')[0]
+        if '=' in name:
+            name = name.split('=', 1)[1]
+        names.add(name.strip().lower())
+    if AD_ADMIN_GROUP.lower() in names:
+        return 'admin'
+    if AD_OPERATOR_GROUP.lower() in names:
+        return 'operator'
+    return 'viewer'
+
+
+def ad_authenticate(username, password):
+    """Verify a domain user's password against AD and derive their dashboard role.
+
+    Returns (role, user_dn) on success, None otherwise. Never raises.
+    """
+    if not AD_ENABLED or not AD_BIND_DN or not password:
+        return None
+    if not _AD_USERNAME_RE.match(username or ''):
+        return None
+    try:
+        import ssl as _ssl
+        from ldap3 import ALL, Connection, Server, SUBTREE, Tls
+
+        tls = Tls(validate=_ssl.CERT_REQUIRED if AD_TLS_VALIDATE else _ssl.CERT_NONE)
+        server = Server(AD_SERVER, port=389 if AD_STARTTLS else 636,
+                        use_ssl=not AD_STARTTLS, tls=tls, get_info=ALL, connect_timeout=5)
+        # 1. service-account search for the user and their groups
+        with Connection(server, user=AD_BIND_DN, password=AD_BIND_PASSWORD, auto_bind=True) as svc:
+            svc.search(AD_BASE_DN, f'(sAMAccountName={username})', SUBTREE,
+                       attributes=['memberOf', 'userAccountControl'])
+            if not svc.entries:
+                return None
+            entry = svc.entries[0]
+            uac = int(entry.userAccountControl.value or 0)
+            if uac & 0x2:                      # ACCOUNTDISABLE
+                return None
+            user_dn = entry.entry_dn
+            groups = list(entry.memberOf.values or [])
+        # 2. the real password check: bind as the user
+        with Connection(server, user=user_dn, password=password, auto_bind=True):
+            pass
+        return role_from_groups(groups), user_dn
+    except Exception:
+        app.logger.exception('AD authentication failed for %s', username)
+        return None
 
 
 # --------------------------------------------------------------------------- DB helpers
@@ -131,6 +203,7 @@ def csrf_token():
 
 
 app.jinja_env.globals['csrf_token'] = csrf_token
+app.jinja_env.globals['auth_ad'] = AD_ENABLED
 
 
 @app.before_request
@@ -237,11 +310,24 @@ def login():
             flash('Too many failed attempts. Try again later.', 'error')
             return render_template('login.html'), 429
         user = row('SELECT id, username, password_hash, role, enabled FROM dashboard_users WHERE username=%s', (username,))
-        if user and user['enabled']:
+        local_hash = bool(user and user['enabled'] and user['password_hash'])
+        if local_hash:
             ok = check_password_hash(user['password_hash'], password)
         else:
             ok = False
-            check_password_hash(_DUMMY_HASH, password)
+            check_password_hash(_DUMMY_HASH, password)   # equal timing for unknown users
+        if not ok and AD_ENABLED:
+            # domain account: authenticate against AD and (re)provision the local row
+            result = ad_authenticate(username, password)
+            if result:
+                role, _dn = result
+                execute('INSERT INTO dashboard_users(username,password_hash,role,enabled,auth_source) '
+                        'VALUES(%s,NULL,%s,1,"ad") '
+                        'ON DUPLICATE KEY UPDATE role=VALUES(role), enabled=1, auth_source="ad"',
+                        (username, role))
+                user = row('SELECT id, username, password_hash, role, enabled FROM dashboard_users '
+                           'WHERE username=%s', (username,))
+                ok = bool(user and user['enabled'])
         if ok:
             _failed_logins.pop(key, None)
             session.clear()
@@ -344,7 +430,7 @@ def enabled_admins(exclude_id=None):
 @app.get('/admin/users')
 @role_required('admin')
 def admin_users():
-    users = rows('SELECT id,username,role,enabled,created_at,last_login FROM dashboard_users ORDER BY username')
+    users = rows('SELECT id,username,role,enabled,auth_source,created_at,last_login FROM dashboard_users ORDER BY username')
     return render_template('users.html', users=users, roles=ROLE_LEVEL.keys())
 
 

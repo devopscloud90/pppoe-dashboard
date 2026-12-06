@@ -163,7 +163,21 @@ class FakeDB:
 
         # --- dashboard users
         if s.startswith('SELECT id, username, password_hash, role, enabled FROM dashboard_users WHERE username=%s'):
-            return [u for u in self.users.values() if u['username'] == p[0]]
+            return [dict(u) for u in self.users.values() if u['username'] == p[0]]
+        if s.startswith('INSERT INTO dashboard_users(username,password_hash,role,enabled,auth_source)'):
+            self._begin()
+            if any(u['username'] == p[0] for u in self.users.values()):
+                user = next(u for u in self.users.values() if u['username'] == p[0])
+                user['role'] = p[1]
+                user['enabled'] = 1
+                user['auth_source'] = 'ad'
+                user['password_hash'] = None
+                return []
+            uid = self.nid()
+            self.users[uid] = {'id': uid, 'username': p[0], 'password_hash': None, 'role': p[1],
+                               'enabled': 1, 'auth_source': 'ad'}
+            cur.lastrowid = uid
+            return []
         if (s.startswith('SELECT id, username, role, enabled FROM dashboard_users WHERE id=%s')
                 or s.startswith('SELECT id, role, enabled FROM dashboard_users WHERE id=%s')):
             user = self.users.get(p[0])
@@ -174,8 +188,8 @@ class FakeDB:
             exclude = p[0] if p else None
             return [{'n': sum(1 for u in self.users.values()
                               if u['role'] == 'admin' and u['enabled'] and u['id'] != exclude)}]
-        if s.startswith('SELECT id,username,role,enabled,created_at,last_login FROM dashboard_users'):
-            return [dict(u, created_at=None, last_login=None)
+        if s.startswith('SELECT id,username,role,enabled,auth_source,created_at,last_login FROM dashboard_users'):
+            return [dict(u, created_at=None, last_login=None, auth_source=u.get('auth_source', 'local'))
                     for u in sorted(self.users.values(), key=lambda u: u['username'])]
         if s.startswith('INSERT INTO dashboard_users'):
             self._begin()
