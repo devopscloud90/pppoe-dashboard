@@ -1,0 +1,18 @@
+[Unit]
+Description=PPPoE dashboard usage rollup (radacct -> usage_daily) and quota enforcement
+After=network-online.target mysql.service mariadb.service
+
+[Service]
+Type=oneshot
+User=pppoedash
+Group=pppoedash
+WorkingDirectory=/opt/pppoe-dashboard
+EnvironmentFile=/opt/pppoe-dashboard/.env
+# Runs in order; enforcement only runs if the rollup succeeded, so it never acts on stale totals.
+ExecStart=/opt/pppoe-dashboard/venv/bin/flask --app app rollup-usage
+ExecStart=/opt/pppoe-dashboard/venv/bin/flask --app app enforce-quotas
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/pppoe-dashboard

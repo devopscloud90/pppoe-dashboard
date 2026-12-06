@@ -132,7 +132,7 @@ Changes in this release:
 ## Upgrade steps
 
 ```bash
-mysql -u root -p radius < /opt/pppoe-dashboard/schema_upgrade_v2.sql   # ignore "duplicate key name" if an index exists
+mysql -u root -p radius < /opt/pppoe-dashboard/schema_upgrade_v2.sql   # safe to re-run
 sudo cp /opt/pppoe-dashboard/deploy/pppoe-dashboard.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
@@ -166,7 +166,118 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON radius.radcheck TO 'radius_dashboard'@'1
 FLUSH PRIVILEGES;
 ```
 
-Note: usage is attributed to the session start date (calendar month). This is fine for monitoring, but don't treat it as billing-grade accounting.
+# Accurate quota accounting (usage rollup)
+
+`radacct` only stores running totals per session. Before this change, monthly quotas and "today's" traffic
+were summed by **session start date**, so an always-on PPPoE session that started last month counted nothing
+toward this month's quota.
+
+Now a small job, `flask rollup-usage`, runs every minute. It remembers the counters it last saw for each
+session (`usage_progress`) and adds only the growth to `usage_daily`, on the day the NAS reported it.
+Monthly quotas, quota enforcement, "Today's upload/download" and `/api/users/<name>/usage` all read
+`usage_daily`.
+
+Install:
+
+```bash
+mysql -u root -p radius < /opt/pppoe-dashboard/schema_usage.sql   # safe to re-run; seeds history once
+```
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.usage_daily TO 'radius_dashboard'@'127.0.0.1';
+GRANT SELECT, INSERT, UPDATE, DELETE ON radius.usage_progress TO 'radius_dashboard'@'127.0.0.1';
+FLUSH PRIVILEGES;
+```
+
+```bash
+sudo cp /opt/pppoe-dashboard/deploy/pppoe-usage-rollup.service /opt/pppoe-dashboard/deploy/pppoe-usage-rollup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pppoe-usage-rollup.timer
+sudo systemctl start pppoe-usage-rollup.service && journalctl -u pppoe-usage-rollup -n 5
+```
+
+Notes:
+- **The timer is required.** Without it, "this month" and "today" stop increasing.
+- Figures lag by up to the rollup interval plus the NAS `accounting-interim-interval` (about 1–2 minutes with the defaults).
+- History from before the upgrade is loaded once by session start date (same as the old behaviour); everything
+  after is counted on the day it was transferred.
+- `USAGE_LOOKBACK_DAYS` (default 7) sets how long closed sessions are re-checked for late Stop records. If the
+  rollup is stopped for longer than this, traffic of sessions that ended in the meantime is not counted.
+- Only one rollup runs at a time (MySQL `GET_LOCK`), and each run is a single transaction.
+- The all-time totals on the dashboard still come from `radacct`.
+
+# Automatic quota enforcement
+
+The rollup timer now also runs `flask enforce-quotas` every minute, right after `rollup-usage`
+(only if the rollup succeeded). For every subscriber with **Enforce** ticked:
+
+- reaching the monthly quota → suspended automatically (`suspend_reason='quota'`, shown as "Suspended (quota)");
+- back under quota (the 1st of the month, quota raised) or Enforce turned off → **restored automatically**.
+
+Suspensions made with the Suspend button (`suspend_reason='manual'`) are never lifted automatically.
+Unsuspending a subscriber who is still over quota shows a warning: they'll be suspended again within a minute
+unless you raise the quota or turn off Enforce. The "Enforce exceeded quotas now" button runs the same logic.
+
+Upgrade:
+
+```bash
+mysql -u root -p radius < /opt/pppoe-dashboard/schema_upgrade_v4.sql   # existing suspensions become 'manual'
+sudo cp /opt/pppoe-dashboard/deploy/pppoe-usage-rollup.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl restart pppoe-dashboard
+```
+
+## Optional: disconnect sessions immediately (RADIUS Disconnect-Request, RFC 5176)
+
+Without this, a suspended subscriber stays online until their session drops, and is rejected when they
+reconnect. To cut them off immediately, the dashboard can send a Disconnect-Request to the NAS for each
+active session, using `radclient`:
+
+```bash
+sudo apt install -y freeradius-utils           # provides /usr/bin/radclient
+echo -n 'YOUR-DYNAMIC-AUTH-SECRET' | sudo tee /opt/pppoe-dashboard/coa_secret >/dev/null
+sudo chown pppoedash:pppoedash /opt/pppoe-dashboard/coa_secret && sudo chmod 600 /opt/pppoe-dashboard/coa_secret
+```
+
+Add to `.env`, then restart `pppoe-dashboard`:
+
+```
+COA_SECRET_FILE=/opt/pppoe-dashboard/coa_secret
+COA_PORT=3799
+```
+
+On VyOS, allow dynamic authorization from radius01 with the same secret. On VyOS 1.4 this is roughly:
+`set service pppoe-server authentication radius dynamic-author server 192.168.99.20`, `... dynamic-author port 3799`,
+`... dynamic-author key YOUR-DYNAMIC-AUTH-SECRET`. Check the docs for your VyOS version.
+
+- The secret is passed to radclient with `-S <file>`, so it never shows in the process list.
+- Disconnects are best effort: a NAS that doesn't answer is logged (`journalctl -u pppoe-usage-rollup`), and the
+  suspension stays in place either way.
+- Manual suspensions disconnect too.
+- Test from radius01:
+  `echo 'User-Name = "sqltest"' | radclient -x -S /opt/pppoe-dashboard/coa_secret 192.168.99.1:3799 disconnect`
+
+# RADIUS row ownership upgrade (v3)
+
+- The dashboard now records the exact `radcheck` (Reject) and `radreply` (Filter-Id) rows it creates
+  (`subscriber_policies.reject_radcheck_id` / `filter_radreply_id`) and only ever deletes those rows.
+  Manually added `Auth-Type := Reject` and `Filter-Id` rows are never touched, whatever order they were added in.
+- Suspend/Unsuspend sends the desired state (`suspended=1|0`) instead of toggling, so a double-click,
+  a resubmitted form or a stale second tab can't reverse the action.
+- The "Dashboard" button on the Users and Subscribers pages goes to `/dashboard`.
+- Login redirects keep the query string; non-API 500 errors show an HTML page; changing the role of an
+  unknown user returns 404.
+- `schema_upgrade_v2.sql` and `schema_upgrade_v3.sql` are idempotent (safe to re-run, MySQL and MariaDB).
+
+Upgrade an existing database (fresh installs get the columns from `schema_quota.sql`):
+
+```bash
+mysql -u root -p radius < /opt/pppoe-dashboard/schema_upgrade_v2.sql
+mysql -u root -p radius < /opt/pppoe-dashboard/schema_upgrade_v3.sql
+sudo systemctl restart pppoe-dashboard
+```
+
+v3 backfills the new columns from existing rows. Suspensions it can't match fall back to the old
+"remove the newest Reject row" behaviour on unsuspend.
 
 ## Running the tests
 

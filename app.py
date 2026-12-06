@@ -1,12 +1,15 @@
+import ipaddress
 import math
 import os
 import secrets
+import subprocess
 import time
 from collections import defaultdict
 from datetime import datetime
 from functools import wraps
 from urllib.parse import urlsplit
 
+import click
 from dotenv import load_dotenv
 from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
                    request, session, url_for)
@@ -161,7 +164,8 @@ def login_required(fn):
         if not g.user:
             if request.path.startswith('/api/'):
                 return jsonify(error='Authentication required'), 401
-            return redirect(url_for('login', next=request.path))
+            # full_path keeps the query string; Werkzeug appends a bare '?' when there is none.
+            return redirect(url_for('login', next=request.full_path.rstrip('?')))
         return fn(*args, **kwargs)
     return wrapped
 
@@ -286,8 +290,10 @@ def dashboard():
     summary = row('SELECT SUM(acctstoptime IS NULL) online, COUNT(*) sessions, '
                   'COALESCE(SUM(acctinputoctets),0) upload_bytes, COALESCE(SUM(acctoutputoctets),0) download_bytes, '
                   'COALESCE(SUM(acctinputoctets+acctoutputoctets),0) total_bytes FROM radacct')
-    today = row('SELECT COALESCE(SUM(acctinputoctets),0) upload_bytes, COALESCE(SUM(acctoutputoctets),0) download_bytes, '
-                'COALESCE(SUM(acctinputoctets+acctoutputoctets),0) total_bytes FROM radacct WHERE acctstarttime >= CURRENT_DATE()')
+    # Traffic actually transferred today (from the usage rollup), not "bytes of sessions that started today".
+    today = row('SELECT COALESCE(SUM(upload_bytes),0) upload_bytes, COALESCE(SUM(download_bytes),0) download_bytes, '
+                'COALESCE(SUM(upload_bytes+download_bytes),0) total_bytes FROM usage_daily '
+                'WHERE usage_date = CURRENT_DATE()')
     active = rows(
         'SELECT radacctid, username, framedipaddress, nasipaddress, callingstationid, acctsessionid, '
         'acctstarttime, acctupdatetime, '
@@ -316,11 +322,10 @@ def user_usage(username):
                  'COALESCE(SUM(acctoutputoctets),0) download_bytes,'
                  'COALESCE(SUM(acctinputoctets+acctoutputoctets),0) total_bytes '
                  'FROM radacct WHERE username=%s GROUP BY username', (username,))
-    daily = rows('SELECT DATE(acctstarttime) usage_date,COALESCE(SUM(acctinputoctets),0) upload_bytes,'
-                 'COALESCE(SUM(acctoutputoctets),0) download_bytes,'
-                 'COALESCE(SUM(acctinputoctets+acctoutputoctets),0) total_bytes FROM radacct '
-                 'WHERE username=%s AND acctstarttime>=DATE_SUB(CURRENT_DATE(),INTERVAL %s DAY) '
-                 'GROUP BY DATE(acctstarttime) ORDER BY usage_date', (username, days))
+    daily = rows('SELECT usage_date, upload_bytes, download_bytes, upload_bytes+download_bytes total_bytes '
+                 'FROM usage_daily WHERE username=%s '
+                 'AND usage_date>=DATE_SUB(CURRENT_DATE(),INTERVAL %s DAY) ORDER BY usage_date',
+                 (username, days))
     for item in daily:
         item['usage_date'] = iso(item.get('usage_date'))
     return jsonify(username=username, totals=totals, daily=daily)
@@ -366,6 +371,9 @@ def create_user():
 @role_required('admin')
 def change_role(user_id):
     role = request.form.get('role')
+    target = row('SELECT id, role, enabled FROM dashboard_users WHERE id=%s', (user_id,))
+    if not target:
+        abort(404)
     if role not in ROLE_LEVEL:
         flash('Invalid role.', 'error')
     elif user_id == g.user['id'] and role != 'admin':
@@ -399,42 +407,63 @@ def subscriber_exists(username):
     return bool(row('SELECT 1 FROM radcheck WHERE username=%s LIMIT 1', (username,)))
 
 
-# Calendar-month usage per user. '%%' is required because these queries are executed with params.
-MONTH_USAGE_SQL = ("SELECT username, SUM(COALESCE(acctinputoctets,0)+COALESCE(acctoutputoctets,0)) used "
-                   "FROM radacct WHERE acctstarttime >= DATE_FORMAT(CURRENT_DATE(),'%%Y-%%m-01') "
+# Calendar-month usage per user, from the per-day rollup (see rollup_usage). Bytes are counted on
+# the day they were transferred, so long-running sessions that started in an earlier month count
+# toward this month's quota. '%%' is required because these queries are executed with params.
+MONTH_USAGE_SQL = ("SELECT username, SUM(upload_bytes+download_bytes) used "
+                   "FROM usage_daily WHERE usage_date >= DATE_FORMAT(CURRENT_DATE(),'%%Y-%%m-01') "
                    "GROUP BY username")
 
 
 def sync_radius_policy(username):
     """Write Filter-Id / Reject rows for one user. Does NOT commit: the caller owns the transaction.
 
-    Only the Reject row created by the dashboard (tracked via subscriber_policies.reject_managed)
-    is ever removed, so manually added Reject rules are preserved.
+    The dashboard only ever deletes rows it created itself. Their ids are stored in
+    subscriber_policies.filter_radreply_id and .reject_radcheck_id, so Filter-Id and
+    Auth-Type := Reject rows added by hand are never touched.
     """
-    policy = row('SELECT sp.username, sp.suspended, sp.reject_managed, bp.download_kbps, bp.upload_kbps '
+    policy = row('SELECT sp.username, sp.suspended, sp.reject_managed, sp.reject_radcheck_id, '
+                 'sp.filter_radreply_id, bp.download_kbps, bp.upload_kbps '
                  'FROM subscriber_policies sp LEFT JOIN bandwidth_profiles bp ON bp.id=sp.profile_id '
                  'WHERE sp.username=%s FOR UPDATE', (username,))
-    execute("DELETE FROM radreply WHERE username=%s AND attribute='Filter-Id'", (username,), commit=False)
     if not policy:
         return
+
+    # --- bandwidth (Filter-Id): replace only the dashboard's own row
+    if policy.get('filter_radreply_id'):
+        execute("DELETE FROM radreply WHERE id=%s AND username=%s AND attribute='Filter-Id'",
+                (policy['filter_radreply_id'], username), commit=False)
+    filter_id = None
     if policy.get('download_kbps') and policy.get('upload_kbps'):
-        execute("INSERT INTO radreply(username,attribute,op,value) VALUES(%s,'Filter-Id',':=',%s)",
-                (username, f"{policy['download_kbps']}/{policy['upload_kbps']}"), commit=False)
+        filter_id = execute("INSERT INTO radreply(username,attribute,op,value) VALUES(%s,'Filter-Id',':=',%s)",
+                            (username, f"{policy['download_kbps']}/{policy['upload_kbps']}"), commit=False)
+    if filter_id != policy.get('filter_radreply_id'):
+        execute('UPDATE subscriber_policies SET filter_radreply_id=%s WHERE username=%s',
+                (filter_id, username), commit=False)
+
+    # --- suspension (Auth-Type := Reject): add / remove only the dashboard's own row
     if policy.get('suspended') and not policy.get('reject_managed'):
-        execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(%s,'Auth-Type',':=','Reject')",
-                (username,), commit=False)
-        execute('UPDATE subscriber_policies SET reject_managed=1 WHERE username=%s', (username,), commit=False)
+        reject_id = execute("INSERT INTO radcheck(username,attribute,op,value) VALUES(%s,'Auth-Type',':=','Reject')",
+                            (username,), commit=False)
+        execute('UPDATE subscriber_policies SET reject_managed=1, reject_radcheck_id=%s WHERE username=%s',
+                (reject_id, username), commit=False)
     elif not policy.get('suspended') and policy.get('reject_managed'):
-        execute("DELETE FROM radcheck WHERE username=%s AND attribute='Auth-Type' AND value='Reject' "
-                "ORDER BY id DESC LIMIT 1", (username,), commit=False)
-        execute('UPDATE subscriber_policies SET reject_managed=0 WHERE username=%s', (username,), commit=False)
+        if policy.get('reject_radcheck_id'):
+            execute("DELETE FROM radcheck WHERE id=%s AND username=%s AND attribute='Auth-Type' AND value='Reject'",
+                    (policy['reject_radcheck_id'], username), commit=False)
+        else:
+            # Legacy suspension made before reject_radcheck_id existed: fall back to the newest Reject row.
+            execute("DELETE FROM radcheck WHERE username=%s AND attribute='Auth-Type' AND value='Reject' "
+                    "ORDER BY id DESC LIMIT 1", (username,), commit=False)
+        execute('UPDATE subscriber_policies SET reject_managed=0, reject_radcheck_id=NULL WHERE username=%s',
+                (username,), commit=False)
 
 
 @app.get('/subscribers')
 @role_required('operator')
 def subscribers():
     data = rows(
-        'SELECT rc.username, sp.profile_id, sp.monthly_quota_bytes, sp.quota_enabled, sp.suspended, '
+        'SELECT rc.username, sp.profile_id, sp.monthly_quota_bytes, sp.quota_enabled, sp.suspended, sp.suspend_reason, '
         'bp.name profile_name, bp.download_kbps, bp.upload_kbps, COALESCE(u.used,0) used_bytes '
         "FROM (SELECT DISTINCT username FROM radcheck WHERE username<>'') rc "
         'LEFT JOIN subscriber_policies sp ON sp.username=rc.username '
@@ -484,17 +513,35 @@ def update_subscriber_policy(username):
 @app.post('/subscribers/<path:username>/suspend')
 @role_required('operator')
 def suspend_subscriber(username):
+    # The form sends the desired state explicitly, so a double-click, a resubmitted form or a
+    # stale second tab can never flip the subscriber back (the old SQL toggled with NOT suspended).
+    desired = parse_int(request.form.get('suspended'), 0, 1)
+    if desired is None:
+        flash('Invalid suspension state.', 'error')
+        return redirect(url_for('subscribers'))
     if not subscriber_exists(username):
         flash('Unknown subscriber.', 'error')
         return redirect(url_for('subscribers'))
 
     def work():
-        execute('INSERT INTO subscriber_policies(username,suspended) VALUES(%s,1) '
-                'ON DUPLICATE KEY UPDATE suspended=NOT suspended', (username,), commit=False)
+        # suspend_reason 'manual' is never lifted automatically; 'quota' suspensions are (see enforce_quotas_now).
+        execute('INSERT INTO subscriber_policies(username,suspended,suspend_reason) VALUES(%s,%s,%s) '
+                'ON DUPLICATE KEY UPDATE suspended=VALUES(suspended), suspend_reason=VALUES(suspend_reason)',
+                (username, desired, 'manual' if desired else None), commit=False)
         sync_radius_policy(username)
 
     in_transaction(work)
-    flash('Subscriber suspension state updated; reconnect is required.', 'success')
+    if desired:
+        flash(f'{username} is suspended. {describe_disconnect(*disconnect_sessions(username))}', 'success')
+    else:
+        flash(f'{username} is unsuspended (manually added Reject rules, if any, still apply).', 'success')
+        quota = row('SELECT sp.quota_enabled, sp.monthly_quota_bytes, COALESCE(u.used,0) used '
+                    f'FROM subscriber_policies sp LEFT JOIN ({MONTH_USAGE_SQL}) u ON u.username=sp.username '
+                    'WHERE sp.username=%s', (username,))
+        if quota.get('quota_enabled') and quota.get('monthly_quota_bytes') is not None \
+                and int(quota.get('used') or 0) >= int(quota['monthly_quota_bytes']):
+            flash(f'{username} is still over this month\'s quota, so automatic enforcement will suspend them '
+                  'again within a minute. Raise the quota or turn off Enforce to let them stay online.', 'error')
     return redirect(url_for('subscribers'))
 
 
@@ -517,24 +564,222 @@ def create_profile():
     return redirect(url_for('subscribers'))
 
 
-@app.post('/admin/quotas/enforce')
-@role_required('admin')
-def enforce_quotas():
-    exceeded = rows(
+# --------------------------------------------------------------------------- quota enforcement
+# RFC 5176 Disconnect-Request via FreeRADIUS' radclient (package freeradius-utils). Disabled unless
+# COA_SECRET_FILE points at a file holding the NAS dynamic-authorization secret; the secret is read
+# from that file (-S) so it never appears in the process list.
+COA_SECRET_FILE = os.getenv('COA_SECRET_FILE', '')
+COA_PORT = parse_int(os.getenv('COA_PORT', '3799'), 1, 65535) or 3799
+RADCLIENT = os.getenv('RADCLIENT', '/usr/bin/radclient')
+
+
+def _radius_string(value):
+    text = str(value or '')
+    if any(ch in text for ch in '\r\n\0'):
+        raise ValueError('control character in RADIUS attribute value')
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def disconnect_sessions(username):
+    """Disconnect the subscriber's open PPPoE sessions. Returns (acknowledged, attempted).
+
+    Best effort: failures are logged and never raise, because the RADIUS Reject row is already
+    committed, so the subscriber is blocked from reconnecting either way.
+    """
+    if not COA_SECRET_FILE:
+        return 0, 0
+    sessions = rows('SELECT acctsessionid, nasipaddress, framedipaddress FROM radacct '
+                    'WHERE username=%s AND acctstoptime IS NULL', (username,))
+    acked = 0
+    for s in sessions:
+        try:
+            nas = ipaddress.ip_address(str(s.get('nasipaddress') or '').strip())
+            attrs = [f'User-Name = {_radius_string(username)}',
+                     f"Acct-Session-Id = {_radius_string(s.get('acctsessionid'))}"]
+            framed = str(s.get('framedipaddress') or '').strip()
+            if framed:
+                attrs.append(f'Framed-IP-Address = {ipaddress.ip_address(framed)}')
+            target = f'[{nas}]:{COA_PORT}' if nas.version == 6 else f'{nas}:{COA_PORT}'
+            result = subprocess.run(
+                [RADCLIENT, '-x', '-r', '2', '-t', '3', '-S', COA_SECRET_FILE, target, 'disconnect'],
+                input='\n'.join(attrs) + '\n', capture_output=True, text=True, timeout=20, check=False)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            app.logger.exception('Disconnect-Request for %s failed', username)
+            continue
+        if result.returncode == 0 and 'Disconnect-ACK' in result.stdout:
+            acked += 1
+        else:
+            app.logger.warning('Disconnect-Request for %s on %s not acknowledged: %s', username, nas,
+                               (result.stdout + result.stderr).strip()[-300:])
+    return acked, len(sessions)
+
+
+def describe_disconnect(acked, attempted):
+    if not COA_SECRET_FILE:
+        return 'Existing sessions stay up until they reconnect (RADIUS disconnect is not configured).'
+    if not attempted:
+        return 'No active sessions.'
+    if acked == attempted:
+        return f'{acked} active session(s) disconnected.'
+    return f'{acked} of {attempted} active session(s) disconnected; the rest stay up until they reconnect (see logs).'
+
+
+def enforce_quotas_now():
+    """Suspend subscribers over their monthly quota; lift quota suspensions that no longer apply.
+
+    A quota suspension is lifted when the subscriber is back under quota (a new month started, the
+    quota was raised) or enforcement was turned off for them. Manual suspensions are never lifted.
+    Each candidate is re-checked under a row lock, so a concurrent run or operator action can't
+    cause a double suspension or override a manual one. Returns (suspended, restored) usernames.
+    """
+    over = rows(
         'SELECT sp.username FROM subscriber_policies sp '
         f'LEFT JOIN ({MONTH_USAGE_SQL}) u ON u.username=sp.username '
         'WHERE sp.quota_enabled=1 AND sp.suspended=0 AND sp.monthly_quota_bytes IS NOT NULL '
         'AND COALESCE(u.used,0) >= sp.monthly_quota_bytes', ())
+    lift = rows(
+        'SELECT sp.username, sp.suspend_reason FROM subscriber_policies sp '
+        f'LEFT JOIN ({MONTH_USAGE_SQL}) u ON u.username=sp.username '
+        "WHERE sp.suspended=1 AND sp.suspend_reason='quota' AND (sp.quota_enabled=0 "
+        'OR sp.monthly_quota_bytes IS NULL OR COALESCE(u.used,0) < sp.monthly_quota_bytes)', ())
+    suspended, restored = [], []
+
+    def current(username):
+        return row('SELECT suspended, suspend_reason FROM subscriber_policies WHERE username=%s FOR UPDATE',
+                   (username,))
 
     def work():
-        for item in exceeded:
-            execute('UPDATE subscriber_policies SET suspended=1 WHERE username=%s', (item['username'],), commit=False)
+        for item in over:
+            state = current(item['username'])
+            if not state or state['suspended']:
+                continue
+            execute("UPDATE subscriber_policies SET suspended=1, suspend_reason='quota' WHERE username=%s",
+                    (item['username'],), commit=False)
             sync_radius_policy(item['username'])
+            suspended.append(item['username'])
+        for item in lift:
+            state = current(item['username'])
+            if not state or not state['suspended'] or state.get('suspend_reason') != 'quota':
+                continue
+            execute('UPDATE subscriber_policies SET suspended=0, suspend_reason=NULL WHERE username=%s',
+                    (item['username'],), commit=False)
+            sync_radius_policy(item['username'])
+            restored.append(item['username'])
 
     in_transaction(work)
-    flash(f"Quota enforcement completed: {len(exceeded)} subscriber(s) newly suspended. "
-          "Existing sessions require disconnect/reconnect.", 'success')
+    return suspended, restored
+
+
+def run_quota_enforcement():
+    """Enforce quotas, then disconnect newly suspended subscribers (after the commit)."""
+    suspended, restored = enforce_quotas_now()
+    acked = attempted = 0
+    for username in suspended:
+        a, n = disconnect_sessions(username)
+        acked, attempted = acked + a, attempted + n
+    if suspended or restored:
+        app.logger.info('Quota enforcement: suspended %s; restored %s', suspended, restored)
+    return {'suspended': suspended, 'restored': restored, 'acked': acked, 'attempted': attempted}
+
+
+@app.post('/admin/quotas/enforce')
+@role_required('admin')
+def enforce_quotas():
+    result = run_quota_enforcement()
+    message = (f"Quota enforcement completed: {len(result['suspended'])} subscriber(s) newly suspended, "
+               f"{len(result['restored'])} restored.")
+    if result['suspended']:
+        message += ' ' + describe_disconnect(result['acked'], result['attempted'])
+    flash(message, 'success')
     return redirect(url_for('subscribers'))
+
+
+@app.cli.command('enforce-quotas')
+def enforce_quotas_command():
+    """Suspend subscribers over quota and lift expired quota suspensions (run after rollup-usage)."""
+    result = run_quota_enforcement()
+    click.echo(f"Quota enforcement: {len(result['suspended'])} suspended, {len(result['restored'])} restored, "
+               f"{result['acked']}/{result['attempted']} session(s) disconnected.")
+
+
+# --------------------------------------------------------------------------- usage rollup
+# radacct only holds running totals per session, so "usage this month" can't be read from it
+# directly: a session that started last month and is still online would count zero (or all of
+# its bytes would land on its start date). The rollup records the counters it last saw for each
+# session in usage_progress, and adds only the growth since then to usage_daily, on the day the
+# NAS reported it. Run it every minute (deploy/pppoe-usage-rollup.timer).
+USAGE_LOOKBACK_DAYS = parse_int(os.getenv('USAGE_LOOKBACK_DAYS', '7'), 1, 365) or 7
+ROLLUP_LOCK = 'pppoe_usage_rollup'
+
+ROLLUP_CANDIDATES_SQL = (
+    'SELECT r.radacctid, r.username, COALESCE(r.acctinputoctets,0) input_octets, '
+    'COALESCE(r.acctoutputoctets,0) output_octets, '
+    'DATE(COALESCE(r.acctstoptime, r.acctupdatetime, r.acctstarttime, NOW())) usage_date, '
+    'p.input_octets seen_input, p.output_octets seen_output '
+    'FROM radacct r LEFT JOIN usage_progress p ON p.radacctid=r.radacctid '
+    'WHERE r.acctstoptime IS NULL OR r.acctstoptime >= DATE_SUB(NOW(), INTERVAL %s DAY)')
+
+
+def rollup_usage(lookback_days=None):
+    """Add traffic reported since the last run to usage_daily.
+
+    Returns {'sessions': n, 'bytes': n}, or None when another rollup holds the lock.
+    All writes (usage buckets, new baselines, pruning) happen in one transaction, so a
+    failed run changes nothing and the next run picks the same traffic up exactly once.
+    """
+    lookback = lookback_days or USAGE_LOOKBACK_DAYS
+    if not row(f"SELECT GET_LOCK('{ROLLUP_LOCK}', 0) got").get('got'):
+        return None
+    try:
+        buckets = defaultdict(lambda: [0, 0])   # (username, day) -> [upload, download]
+        baselines = []
+        for s in rows(ROLLUP_CANDIDATES_SQL, (lookback,)):
+            cur_in, cur_out = int(s['input_octets'] or 0), int(s['output_octets'] or 0)
+            if s.get('seen_input') is None:
+                d_in, d_out = cur_in, cur_out          # first time we see this session
+            else:
+                seen_in, seen_out = int(s['seen_input']), int(s['seen_output'])
+                if (cur_in, cur_out) == (seen_in, seen_out):
+                    continue                           # nothing new
+                # Counters never go down for one session; if a NAS corrects one, don't subtract.
+                d_in, d_out = max(0, cur_in - seen_in), max(0, cur_out - seen_out)
+            if d_in or d_out:
+                bucket = buckets[(s['username'], s['usage_date'])]
+                bucket[0] += d_in
+                bucket[1] += d_out
+            baselines.append((s['radacctid'], cur_in, cur_out))
+
+        def work():
+            for (username, day), (up, down) in buckets.items():
+                execute('INSERT INTO usage_daily(username,usage_date,upload_bytes,download_bytes) '
+                        'VALUES(%s,%s,%s,%s) ON DUPLICATE KEY UPDATE '
+                        'upload_bytes=upload_bytes+VALUES(upload_bytes), '
+                        'download_bytes=download_bytes+VALUES(download_bytes)',
+                        (username, day, up, down), commit=False)
+            for baseline in baselines:
+                execute('INSERT INTO usage_progress(radacctid,input_octets,output_octets) VALUES(%s,%s,%s) '
+                        'ON DUPLICATE KEY UPDATE input_octets=VALUES(input_octets), '
+                        'output_octets=VALUES(output_octets)', baseline, commit=False)
+            # Forget sessions that closed before the look-back window (they are never read again)
+            # and sessions FreeRADIUS has purged from radacct.
+            execute('DELETE p FROM usage_progress p LEFT JOIN radacct r ON r.radacctid=p.radacctid '
+                    'WHERE r.radacctid IS NULL OR r.acctstoptime < DATE_SUB(NOW(), INTERVAL %s DAY)',
+                    (lookback,), commit=False)
+
+        in_transaction(work)
+        return {'sessions': len(baselines), 'bytes': sum(up + down for up, down in buckets.values())}
+    finally:
+        row(f"SELECT RELEASE_LOCK('{ROLLUP_LOCK}') released")
+
+
+@app.cli.command('rollup-usage')
+def rollup_usage_command():
+    """Add new RADIUS accounting traffic to usage_daily (run every minute)."""
+    result = rollup_usage()
+    if result is None:
+        click.echo('Another usage rollup is running; skipped.')
+    else:
+        click.echo(f"Usage rollup: {result['sessions']} session(s) updated, {result['bytes']} byte(s) added.")
 
 
 # --------------------------------------------------------------------------- errors
@@ -549,7 +794,11 @@ def unhandled(exc):
         mysql.connection.rollback()
     except Exception:
         pass
-    return jsonify(error='Internal server error'), 500
+    if request.path.startswith('/api/'):
+        return jsonify(error='Internal server error'), 500
+    return ('<!doctype html><title>Server error</title><h1>Something went wrong</h1>'
+            '<p>The error was logged. <a href="/dashboard">Back to the dashboard</a></p>',
+            500, {'Content-Type': 'text/html; charset=utf-8'})
 
 
 if __name__ == '__main__':

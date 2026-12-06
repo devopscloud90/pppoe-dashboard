@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the PPPoE dashboard usage rollup every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=pppoe-usage-rollup.service
+
+[Install]
+WantedBy=timers.target

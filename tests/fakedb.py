@@ -11,12 +11,13 @@ fails the test loudly, so a changed query can't pass by accident.
 Writes are transactional: rollback() restores the state of the last commit().
 """
 import copy
+import datetime
 
 GIB = 1024 ** 3
 
 
 class FakeDB:
-    STATE = ('users', 'profiles', 'policies', 'radcheck', 'radreply')
+    STATE = ('users', 'profiles', 'policies', 'radcheck', 'radreply', 'usage_daily', 'progress')
 
     def __init__(self):
         self.users = {}       # id -> {id, username, password_hash, role, enabled}
@@ -25,6 +26,12 @@ class FakeDB:
         self.radcheck = []    # {id, username, attribute, op, value}
         self.radreply = []
         self.usage = {}       # username -> bytes used this calendar month
+        self.radacct = []     # {radacctid, username, input, output, usage_date, stopped_days_ago}
+        self.usage_daily = {}  # (username, 'YYYY-MM-DD') -> [upload, download]
+        self.progress = {}    # radacctid -> (input_octets, output_octets)
+        self.today = datetime.date.today().isoformat()
+        self.lock_free = True
+        self.lock_releases = 0
         self.statements = []  # (sql, params) executed, for assertions
         self.fail_on = None   # substring: raise when a statement contains it
         self.commits = 0
@@ -48,13 +55,15 @@ class FakeDB:
         return self.profiles[profile_id]
 
     def add_radcheck(self, username, attribute='Cleartext-Password', value='secret', op=':='):
-        self.radcheck.append({'id': self.nid(), 'username': username, 'attribute': attribute,
-                              'op': op, 'value': value})
+        entry = {'id': self.nid(), 'username': username, 'attribute': attribute, 'op': op, 'value': value}
+        self.radcheck.append(entry)
+        return entry
 
     def policy(self, username):
         return self.policies.setdefault(username, {
             'username': username, 'profile_id': None, 'monthly_quota_bytes': None,
-            'quota_enabled': 0, 'suspended': 0, 'reject_managed': 0})
+            'quota_enabled': 0, 'suspended': 0, 'suspend_reason': None, 'reject_managed': 0,
+            'reject_radcheck_id': None, 'filter_radreply_id': None})
 
     def rejects(self, username):
         return [r for r in self.radcheck
@@ -62,6 +71,18 @@ class FakeDB:
 
     def filter_ids(self, username):
         return [r['value'] for r in self.radreply if r['username'] == username and r['attribute'] == 'Filter-Id']
+
+    def add_session(self, radacctid, username, upload, download, usage_date=None, stopped_days_ago=None,
+                    nas='192.168.99.1', framed='100.64.0.10', session_id=None):
+        """A radacct row. usage_date is the day of its latest report (stop/update time)."""
+        self.radacct = [r for r in self.radacct if r['radacctid'] != radacctid]
+        self.radacct.append({'radacctid': radacctid, 'username': username, 'input': upload,
+                             'output': download, 'usage_date': usage_date or self.today,
+                             'stopped_days_ago': stopped_days_ago, 'nas': nas, 'framed': framed,
+                             'session_id': session_id or f'sess-{radacctid}'})
+
+    def daily(self, username, day=None):
+        return self.usage_daily.get((username, day or self.today), [0, 0])
 
     # ------------------------------------------------------------ transactions
     def _begin(self):
@@ -86,15 +107,58 @@ class FakeDB:
             return [{'ok': 1}]
         if s.startswith('SELECT SUM(acctstoptime IS NULL) online'):
             return [{'online': 0, 'sessions': 0, 'upload_bytes': 0, 'download_bytes': 0, 'total_bytes': 0}]
-        if s.startswith('SELECT COALESCE(SUM(acctinputoctets),0) upload_bytes'):
-            return [{'upload_bytes': 0, 'download_bytes': 0, 'total_bytes': 0}]
+        if s.startswith('SELECT COALESCE(SUM(upload_bytes),0) upload_bytes'):
+            assert 'FROM usage_daily' in s and 'usage_date = CURRENT_DATE()' in s
+            up = sum(v[0] for (u, d), v in self.usage_daily.items() if d == self.today)
+            down = sum(v[1] for (u, d), v in self.usage_daily.items() if d == self.today)
+            return [{'upload_bytes': up, 'download_bytes': down, 'total_bytes': up + down}]
         if s.startswith('SELECT radacctid'):
             return []
         if s.startswith('SELECT id,username,reply,authdate FROM radpostauth'):
             return []
         if s.startswith('SELECT username,COUNT(*) sessions'):
             return []
-        if s.startswith('SELECT DATE(acctstarttime) usage_date'):
+        if s.startswith('SELECT usage_date, upload_bytes, download_bytes'):
+            assert 'FROM usage_daily WHERE username=%s' in s
+            return [{'usage_date': d, 'upload_bytes': v[0], 'download_bytes': v[1], 'total_bytes': v[0] + v[1]}
+                    for (u, d), v in sorted(self.usage_daily.items()) if u == p[0]]
+
+        # --- usage rollup
+        if s.startswith("SELECT GET_LOCK('pppoe_usage_rollup', 0) got"):
+            return [{'got': 1 if self.lock_free else 0}]
+        if s.startswith("SELECT RELEASE_LOCK('pppoe_usage_rollup') released"):
+            self.lock_releases += 1
+            return [{'released': 1}]
+        if s.startswith('SELECT r.radacctid, r.username, COALESCE(r.acctinputoctets,0) input_octets'):
+            assert 'LEFT JOIN usage_progress p ON p.radacctid=r.radacctid' in s
+            out = []
+            for r in self.radacct:
+                if r['stopped_days_ago'] is not None and r['stopped_days_ago'] > p[0]:
+                    continue
+                seen = self.progress.get(r['radacctid'])
+                out.append({'radacctid': r['radacctid'], 'username': r['username'],
+                            'input_octets': r['input'], 'output_octets': r['output'],
+                            'usage_date': r['usage_date'],
+                            'seen_input': seen[0] if seen else None, 'seen_output': seen[1] if seen else None})
+            return out
+        if s.startswith('INSERT INTO usage_daily(username,usage_date,upload_bytes,download_bytes)'):
+            assert 'upload_bytes=upload_bytes+VALUES(upload_bytes)' in s
+            self._begin()
+            bucket = self.usage_daily.setdefault((p[0], p[1]), [0, 0])
+            bucket[0] += p[2]
+            bucket[1] += p[3]
+            return []
+        if s.startswith('INSERT INTO usage_progress(radacctid,input_octets,output_octets)'):
+            self._begin()
+            self.progress[p[0]] = (p[1], p[2])
+            return []
+        if s.startswith('DELETE p FROM usage_progress p LEFT JOIN radacct r'):
+            self._begin()
+            by_id = {r['radacctid']: r for r in self.radacct}
+            for rid in list(self.progress):
+                r = by_id.get(rid)
+                if r is None or (r['stopped_days_ago'] is not None and r['stopped_days_ago'] > p[0]):
+                    del self.progress[rid]
             return []
 
         # --- dashboard users
@@ -148,6 +212,7 @@ class FakeDB:
         # --- subscriber list
         if 'FROM (SELECT DISTINCT username FROM radcheck' in s:
             assert "DATE_FORMAT(CURRENT_DATE(),'%Y-%m-01')" in s.replace('%%', '%')
+            assert 'FROM usage_daily' in s, 'monthly usage must come from the usage rollup'
             out = []
             for name in sorted({r['username'] for r in self.radcheck if r['username']}):
                 sp = self.policies.get(name, {})
@@ -155,6 +220,7 @@ class FakeDB:
                 out.append({'username': name, 'profile_id': sp.get('profile_id'),
                             'monthly_quota_bytes': sp.get('monthly_quota_bytes'),
                             'quota_enabled': sp.get('quota_enabled', 0), 'suspended': sp.get('suspended', 0),
+                            'suspend_reason': sp.get('suspend_reason'),
                             'profile_name': bp.get('name'), 'download_kbps': bp.get('download_kbps'),
                             'upload_kbps': bp.get('upload_kbps'), 'used_bytes': self.usage.get(name, 0)})
             return out
@@ -164,36 +230,64 @@ class FakeDB:
             self._begin()
             self.policy(p[0]).update(profile_id=p[1], monthly_quota_bytes=p[2], quota_enabled=p[3])
             return []
-        if s.startswith('INSERT INTO subscriber_policies(username,suspended)'):
+        if s.startswith('INSERT INTO subscriber_policies(username,suspended,suspend_reason)'):
+            # ON DUPLICATE KEY UPDATE suspended=VALUES(suspended): set, never toggle.
+            assert 'NOT suspended' not in s, 'suspension must be set explicitly, not toggled'
             self._begin()
-            if p[0] in self.policies:
-                sp = self.policies[p[0]]
-                sp['suspended'] = 0 if sp['suspended'] else 1
-            else:
-                self.policy(p[0])['suspended'] = 1
+            self.policy(p[0]).update(suspended=p[1], suspend_reason=p[2])
             return []
-        if s.startswith('SELECT sp.username, sp.suspended, sp.reject_managed'):
+        if s.startswith('SELECT sp.username, sp.suspended, sp.reject_managed, sp.reject_radcheck_id'):
             assert s.endswith('FOR UPDATE'), 'policy row should be locked during sync'
             sp = self.policies.get(p[0])
             if not sp:
                 return []
             bp = self.profiles.get(sp['profile_id']) or {}
             return [{'username': p[0], 'suspended': sp['suspended'], 'reject_managed': sp['reject_managed'],
+                     'reject_radcheck_id': sp.get('reject_radcheck_id'),
+                     'filter_radreply_id': sp.get('filter_radreply_id'),
                      'download_kbps': bp.get('download_kbps'), 'upload_kbps': bp.get('upload_kbps')}]
-        if s.startswith('UPDATE subscriber_policies SET reject_managed=1 WHERE username=%s'):
+        if s.startswith('UPDATE subscriber_policies SET reject_managed=1, reject_radcheck_id=%s WHERE username=%s'):
             self._begin()
-            self.policies[p[0]]['reject_managed'] = 1
+            self.policies[p[1]].update(reject_managed=1, reject_radcheck_id=p[0])
             return []
-        if s.startswith('UPDATE subscriber_policies SET reject_managed=0 WHERE username=%s'):
+        if s.startswith('UPDATE subscriber_policies SET reject_managed=0, reject_radcheck_id=NULL WHERE username=%s'):
             self._begin()
-            self.policies[p[0]]['reject_managed'] = 0
+            self.policies[p[0]].update(reject_managed=0, reject_radcheck_id=None)
             return []
-        if s.startswith('UPDATE subscriber_policies SET suspended=1 WHERE username=%s'):
+        if s.startswith('UPDATE subscriber_policies SET filter_radreply_id=%s WHERE username=%s'):
             self._begin()
-            self.policies[p[0]]['suspended'] = 1
+            self.policies[p[1]]['filter_radreply_id'] = p[0]
             return []
+        if s.startswith("UPDATE subscriber_policies SET suspended=1, suspend_reason='quota' WHERE username=%s"):
+            self._begin()
+            self.policies[p[0]].update(suspended=1, suspend_reason='quota')
+            return []
+        if s.startswith('UPDATE subscriber_policies SET suspended=0, suspend_reason=NULL WHERE username=%s'):
+            self._begin()
+            self.policies[p[0]].update(suspended=0, suspend_reason=None)
+            return []
+        if s.startswith('SELECT suspended, suspend_reason FROM subscriber_policies WHERE username=%s'):
+            assert s.endswith('FOR UPDATE'), 'enforcement must re-check under a row lock'
+            sp = self.policies.get(p[0])
+            return [{'suspended': sp['suspended'], 'suspend_reason': sp.get('suspend_reason')}] if sp else []
+        if s.startswith('SELECT sp.username, sp.suspend_reason FROM subscriber_policies sp'):
+            assert 'FROM usage_daily' in s and "sp.suspend_reason='quota'" in s
+            return [{'username': n, 'suspend_reason': sp.get('suspend_reason')} for n, sp in self.policies.items()
+                    if sp['suspended'] == 1 and sp.get('suspend_reason') == 'quota'
+                    and (sp['quota_enabled'] == 0 or sp['monthly_quota_bytes'] is None
+                         or self.usage.get(n, 0) < sp['monthly_quota_bytes'])]
+        if s.startswith('SELECT sp.quota_enabled, sp.monthly_quota_bytes, COALESCE(u.used,0) used'):
+            assert 'FROM usage_daily' in s
+            sp = self.policies.get(p[0])
+            return [{'quota_enabled': sp['quota_enabled'], 'monthly_quota_bytes': sp['monthly_quota_bytes'],
+                     'used': self.usage.get(p[0], 0)}] if sp else []
+        if s.startswith('SELECT acctsessionid, nasipaddress, framedipaddress FROM radacct'):
+            assert 'acctstoptime IS NULL' in s
+            return [{'acctsessionid': r['session_id'], 'nasipaddress': r['nas'], 'framedipaddress': r['framed']}
+                    for r in self.radacct if r['username'] == p[0] and r['stopped_days_ago'] is None]
         if s.startswith('SELECT sp.username FROM subscriber_policies sp'):
             assert 'sp.suspended=0' in s
+            assert 'FROM usage_daily' in s, 'quota enforcement must use the usage rollup'
             return [{'username': n} for n, sp in self.policies.items()
                     if sp['quota_enabled'] == 1 and sp['suspended'] == 0
                     and sp['monthly_quota_bytes'] is not None
@@ -202,24 +296,33 @@ class FakeDB:
         # --- RADIUS tables
         if s.startswith('SELECT 1 FROM radcheck WHERE username=%s'):
             return [{'1': 1}] if any(r['username'] == p[0] for r in self.radcheck) else []
-        if s.startswith("DELETE FROM radreply WHERE username=%s AND attribute='Filter-Id'"):
+        if s.startswith("DELETE FROM radreply WHERE id=%s AND username=%s AND attribute='Filter-Id'"):
             self._begin()
             self.radreply = [r for r in self.radreply
-                             if not (r['username'] == p[0] and r['attribute'] == 'Filter-Id')]
+                             if not (r['id'] == p[0] and r['username'] == p[1] and r['attribute'] == 'Filter-Id')]
             return []
         if s.startswith("INSERT INTO radreply(username,attribute,op,value) VALUES(%s,'Filter-Id',':=',%s)"):
             self._begin()
-            self.radreply.append({'id': self.nid(), 'username': p[0], 'attribute': 'Filter-Id', 'op': ':=',
+            rid = self.nid()
+            self.radreply.append({'id': rid, 'username': p[0], 'attribute': 'Filter-Id', 'op': ':=',
                                   'value': p[1]})
+            cur.lastrowid = rid
             return []
         if s.startswith("INSERT INTO radcheck(username,attribute,op,value) VALUES(%s,'Auth-Type',':=','Reject')"):
             self._begin()
-            self.add_radcheck(p[0], 'Auth-Type', 'Reject')
+            cur.lastrowid = self.add_radcheck(p[0], 'Auth-Type', 'Reject')['id']
+            return []
+        if s.startswith("DELETE FROM radcheck WHERE id=%s AND username=%s AND attribute='Auth-Type' AND value='Reject'"):
+            self._begin()
+            self.radcheck = [r for r in self.radcheck
+                             if not (r['id'] == p[0] and r['username'] == p[1]
+                                     and r['attribute'] == 'Auth-Type' and r['value'] == 'Reject')]
             return []
         if s.startswith("DELETE FROM radcheck WHERE username=%s AND attribute='Auth-Type' AND value='Reject'"):
+            # Legacy fallback (no reject_radcheck_id recorded): ORDER BY id DESC LIMIT 1
             self._begin()
             matches = self.rejects(p[0])
-            if matches:  # ORDER BY id DESC LIMIT 1
+            if matches:
                 self.radcheck.remove(max(matches, key=lambda r: r['id']))
             return []
 

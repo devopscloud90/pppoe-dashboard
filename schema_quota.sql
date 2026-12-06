@@ -12,7 +12,10 @@ CREATE TABLE IF NOT EXISTS subscriber_policies (
  monthly_quota_bytes BIGINT UNSIGNED NULL,
  quota_enabled TINYINT(1) NOT NULL DEFAULT 0,
  suspended TINYINT(1) NOT NULL DEFAULT 0,
+ suspend_reason ENUM('manual','quota') NULL,
  reject_managed TINYINT(1) NOT NULL DEFAULT 0,
+ reject_radcheck_id INT UNSIGNED NULL,
+ filter_radreply_id INT UNSIGNED NULL,
  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
  CONSTRAINT fk_policy_profile FOREIGN KEY(profile_id) REFERENCES bandwidth_profiles(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
